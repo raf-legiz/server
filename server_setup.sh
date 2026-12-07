@@ -1,145 +1,373 @@
-#!/usr/bin/env bash
-#
-# server_setup.sh — простое меню для первоначальной настройки сервера
-#   1) Сменить пароль root
-#   2) Создать пользователя с правами sudo
-#   0) Выход
-#
-# Запуск: sudo bash server_setup.sh
+#!/bin/bash
 
-set -u
+########################################
+# SERVER SETUP by RAF-LEGIZ
+########################################
 
-# ---------- Цвета ----------
 GREEN='\033[0;32m'
-RED='\033[0;31m'
 YELLOW='\033[1;33m'
-CYAN='\033[0;36m'
+RED='\033[0;31m'
+BLUE='\033[0;34m'
 NC='\033[0m'
 
-info()  { echo -e "${GREEN}[OK]${NC} $*"; }
-warn()  { echo -e "${YELLOW}[!]${NC} $*"; }
-error() { echo -e "${RED}[ОШИБКА]${NC} $*" >&2; }
+pause() {
+    echo ""
+    read -p "Нажмите Enter для продолжения..."
+}
 
-# ---------- Проверка прав ----------
-if [[ $EUID -ne 0 ]]; then
-    error "Скрипт нужно запускать от root (или через sudo)."
-    exit 1
-fi
+get_server_ip() {
+    SERVER_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
 
-# ---------- Определяем группу с правами sudo ----------
-# Debian/Ubuntu -> sudo, RHEL/CentOS/Rocky/Alma/Fedora -> wheel
-detect_sudo_group() {
-    if getent group sudo >/dev/null 2>&1; then
-        echo "sudo"
-    elif getent group wheel >/dev/null 2>&1; then
-        echo "wheel"
+    if [ -z "$SERVER_IP" ]; then
+        SERVER_IP=$(ip route get 1.1.1.1 2>/dev/null | awk '{print $7;exit}')
+    fi
+}
+
+#################################################
+# Подключение с ПК
+#################################################
+
+ssh_client_guide() {
+
+    clear
+    echo -e "${BLUE}========================================${NC}"
+    echo -e "${BLUE}  НАСТРОЙКА SSH ПОДКЛЮЧЕНИЯ НА ПК${NC}"
+    echo -e "${BLUE}========================================${NC}"
+    echo ""
+
+    read -p "Как назвать подключение? : " SSH_HOST
+
+    read -p "Введите имя пользователя сервера (root/user): " SSH_USER
+
+    read -p "Как назвать SSH ключ? : " SSH_KEY_NAME
+
+    echo ""
+    echo "Выберите режим проверки ключей:"
+    echo "1) no"
+    echo "2) ask (рекомендуется)"
+    echo ""
+
+    read -p "Ваш выбор: " CHECKING
+
+    if [ "$CHECKING" = "1" ]; then
+        STRICT_MODE="no"
     else
-        echo ""
-    fi
-}
-
-# ---------- Запрос пароля с подтверждением ----------
-# Результат кладёт в глобальную переменную PASSWORD
-ask_password() {
-    local p1 p2
-    while true; do
-        read -r -s -p "Введите пароль: " p1; echo
-        if [[ -z "$p1" ]]; then
-            error "Пароль не может быть пустым."
-            continue
-        fi
-        if [[ ${#p1} -lt 8 ]]; then
-            warn "Пароль короче 8 символов — лучше использовать более длинный."
-            read -r -p "Всё равно использовать? [y/N]: " ans
-            [[ "$ans" =~ ^[Yy]$ ]] || continue
-        fi
-        read -r -s -p "Повторите пароль: " p2; echo
-        if [[ "$p1" != "$p2" ]]; then
-            error "Пароли не совпадают, попробуйте ещё раз."
-            continue
-        fi
-        PASSWORD="$p1"
-        return 0
-    done
-}
-
-# ---------- 1. Смена пароля root ----------
-change_root_password() {
-    echo -e "\n${CYAN}=== Смена пароля пользователя root ===${NC}"
-    ask_password
-    if echo "root:${PASSWORD}" | chpasswd; then
-        info "Пароль root успешно изменён."
-    else
-        error "Не удалось изменить пароль root."
-    fi
-    PASSWORD=""
-}
-
-# ---------- 2. Создание пользователя с sudo ----------
-create_sudo_user() {
-    echo -e "\n${CYAN}=== Создание пользователя с правами sudo ===${NC}"
-
-    local sudo_group
-    sudo_group=$(detect_sudo_group)
-    if [[ -z "$sudo_group" ]]; then
-        error "Не найдена группа sudo/wheel. Установите sudo: apt install sudo  или  dnf install sudo"
-        return 1
+        STRICT_MODE="ask"
     fi
 
-    local username
-    while true; do
-        read -r -p "Имя нового пользователя: " username
-        if [[ -z "$username" ]]; then
-            error "Имя не может быть пустым."
-        elif ! [[ "$username" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
-            error "Недопустимое имя. Используйте строчные латинские буквы, цифры, '_' и '-' (начинать с буквы или '_')."
-        else
-            break
-        fi
-    done
+    echo ""
 
-    if id "$username" >/dev/null 2>&1; then
-        warn "Пользователь '$username' уже существует."
-        read -r -p "Добавить его в группу $sudo_group? [y/N]: " ans
-        if [[ "$ans" =~ ^[Yy]$ ]]; then
-            usermod -aG "$sudo_group" "$username" \
-                && info "Пользователь '$username' добавлен в группу $sudo_group." \
-                || error "Не удалось добавить в группу."
-        fi
-        return 0
-    fi
+    read -p "ServerAliveInterval (рекомендуется 60): " ALIVE_INTERVAL
 
-    ask_password
+    [ -z "$ALIVE_INTERVAL" ] && ALIVE_INTERVAL="60"
 
-    if useradd -m -s /bin/bash "$username"; then
-        echo "${username}:${PASSWORD}" | chpasswd
-        usermod -aG "$sudo_group" "$username"
-        info "Пользователь '$username' создан и добавлен в группу $sudo_group."
-        echo "    Проверка: su - $username  →  sudo whoami  (должно вывести root)"
-    else
-        error "Не удалось создать пользователя '$username'."
-    fi
-    PASSWORD=""
-}
+    echo ""
 
-# ---------- Меню ----------
-show_menu() {
-    echo -e "\n${CYAN}==============================${NC}"
-    echo -e "${CYAN}   Настройка сервера${NC}"
-    echo -e "${CYAN}==============================${NC}"
-    echo "  1) Сменить пароль root"
-    echo "  2) Создать пользователя с правами sudo"
-    echo "  0) Выход"
-    echo -e "${CYAN}------------------------------${NC}"
-}
+    read -p "ServerAliveCountMax (рекомендуется 10): " ALIVE_COUNT
 
-while true; do
-    show_menu
-    read -r -p "Выберите пункт: " choice
-    case "$choice" in
-        1) change_root_password ;;
-        2) create_sudo_user ;;
-        0) echo "Выход."; exit 0 ;;
-        *) error "Неверный выбор, введите 0, 1 или 2." ;;
+    [ -z "$ALIVE_COUNT" ] && ALIVE_COUNT="10"
+
+    echo ""
+    echo "SSH Порт:"
+    echo "1) 22"
+    echo "2) Указать свой"
+    echo "3) Сгенерировать безопасный"
+    echo ""
+
+    read -p "Выберите вариант: " PORT_MODE
+
+    case $PORT_MODE in
+        1)
+            SSH_PORT="22"
+            ;;
+        2)
+            read -p "Введите порт: " SSH_PORT
+            ;;
+        3)
+            SSH_PORT=$(shuf -i 20000-65000 -n 1)
+            echo ""
+            echo -e "${GREEN}Сгенерирован порт: ${SSH_PORT}${NC}"
+            ;;
+        *)
+            SSH_PORT="22"
+            ;;
     esac
-done
+
+    get_server_ip
+
+    clear
+
+    echo "========================================"
+    echo "ШАГ 1. СОЗДАНИЕ SSH КЛЮЧЕЙ"
+    echo "========================================"
+    echo ""
+
+    echo "Windows/Linux/macOS:"
+    echo ""
+
+    echo 'ssh-keygen -t ed25519 -C "Administrative Server"'
+
+    echo ""
+    echo "Просмотр публичного ключа:"
+    echo ""
+
+    echo "Linux/macOS:"
+    echo "cat ~/.ssh/id_ed25519.pub"
+
+    echo ""
+    echo "Windows PowerShell:"
+    echo 'type $HOME\.ssh\id_ed25519.pub'
+
+    echo ""
+    echo "========================================"
+    echo "ПЕРЕИМЕНОВАНИЕ КЛЮЧА"
+    echo "========================================"
+    echo ""
+
+    echo "Linux/macOS:"
+    echo "mv ~/.ssh/id_ed25519 ~/.ssh/$SSH_KEY_NAME"
+    echo "mv ~/.ssh/id_ed25519.pub ~/.ssh/$SSH_KEY_NAME.pub"
+
+    echo ""
+    echo "Windows PowerShell:"
+    echo "Rename-Item \$HOME\.ssh\id_ed25519 \$HOME\.ssh\$SSH_KEY_NAME"
+    echo "Rename-Item \$HOME\.ssh\id_ed25519.pub \$HOME\.ssh\$SSH_KEY_NAME.pub"
+
+    echo ""
+    echo "========================================"
+    echo "ГОТОВЫЙ CONFIG"
+    echo "========================================"
+    echo ""
+
+cat << EOF
+
+Host $SSH_HOST
+    HostName $SERVER_IP
+    StrictHostKeyChecking $STRICT_MODE
+    User $SSH_USER
+    ForwardAgent yes
+    IdentityFile ~/.ssh/$SSH_KEY_NAME
+    IdentitiesOnly yes
+    AddKeysToAgent yes
+    ServerAliveInterval $ALIVE_INTERVAL
+    ServerAliveCountMax $ALIVE_COUNT
+    Port $SSH_PORT
+
+EOF
+
+    echo ""
+    echo "Создать файл config:"
+    echo ""
+
+    echo "Windows PowerShell:"
+    echo 'New-Item -Path $HOME\.ssh\config -ItemType File'
+    echo 'notepad $HOME\.ssh\config'
+
+    echo ""
+    echo "Linux:"
+    echo "touch ~/.ssh/config"
+    echo "nano ~/.ssh/config"
+
+    pause
+}
+
+#################################################
+# Подготовка сервера
+#################################################
+
+ssh_server_setup() {
+
+    clear
+
+    echo "========================================"
+    echo "ПОДГОТОВКА СЕРВЕРА"
+    echo "========================================"
+    echo ""
+
+    read -p "Создали публичный и приватный SSH ключ? (yes/no): " KEYS_CREATED
+
+    if [[ "$KEYS_CREATED" != "yes" ]]; then
+
+        echo ""
+        echo -e "${RED}Сначала создайте SSH ключ на ПК.${NC}"
+        pause
+        return
+
+    fi
+
+    echo ""
+    echo "Проверяю Nano..."
+
+    if ! command -v nano >/dev/null 2>&1; then
+
+        echo "Nano отсутствует. Устанавливаю..."
+
+        apt update
+        apt install nano -y
+
+    fi
+
+    echo ""
+    echo "Создаем каталог .ssh"
+
+    mkdir -p ~/.ssh
+
+    chmod 700 ~/.ssh
+
+    echo ""
+    echo "Создаем authorized_keys"
+
+    touch ~/.ssh/authorized_keys
+
+    chmod 600 ~/.ssh/authorized_keys
+
+    echo ""
+    echo "Открываю файл для вставки публичного ключа"
+
+    sleep 2
+
+    nano ~/.ssh/authorized_keys
+
+    echo ""
+    read -p "Публичный ключ вставлен? (yes/no): " KEY_INSERTED
+
+    if [[ "$KEY_INSERTED" != "yes" ]]; then
+
+        echo ""
+        echo "Настройка остановлена."
+
+        pause
+        return
+    fi
+
+    echo ""
+
+    CURRENT_USER=$(whoami)
+
+    if [ "$CURRENT_USER" = "root" ]; then
+
+        echo ""
+        echo "Вы вошли под root."
+
+        read -p "Включить вход root только по SSH ключу? (yes/no): " ROOT_PROTECT
+
+        if [[ "$ROOT_PROTECT" == "yes" ]]; then
+
+            cp /etc/ssh/sshd_config /etc/ssh/sshd_config.backup
+
+            sed -i 's/^#*PermitRootLogin.*/PermitRootLogin prohibit-password/' /etc/ssh/sshd_config
+
+            if sshd -t; then
+
+                systemctl restart ssh 2>/dev/null || true
+                systemctl restart sshd 2>/dev/null || true
+
+                echo ""
+                echo -e "${GREEN}Root переведен на авторизацию по SSH ключу.${NC}"
+
+            else
+
+                echo ""
+                echo -e "${RED}Ошибка конфигурации SSH.${NC}"
+
+                cp /etc/ssh/sshd_config.backup /etc/ssh/sshd_config
+
+            fi
+        fi
+    fi
+
+    echo ""
+
+    echo -e "${GREEN}Настройка завершена.${NC}"
+
+    pause
+}
+
+#################################################
+# SSH Меню
+#################################################
+
+ssh_menu() {
+
+    while true
+    do
+
+        clear
+
+        echo "========================================"
+        echo "              SSH MENU"
+        echo "========================================"
+        echo ""
+        echo "1) Подготовка подключения на ПК"
+        echo "2) Настройка сервера под SSH ключи"
+        echo "0) Назад"
+        echo ""
+
+        read -p "Выберите действие: " ACTION
+
+        case $ACTION in
+
+            1)
+                ssh_client_guide
+                ;;
+
+            2)
+                ssh_server_setup
+                ;;
+
+            0)
+                break
+                ;;
+
+            *)
+                echo "Неверный выбор"
+                sleep 2
+                ;;
+
+        esac
+
+    done
+}
+
+#################################################
+# Главное меню
+#################################################
+
+main_menu() {
+
+    while true
+    do
+
+        clear
+
+        echo "========================================"
+        echo "      SERVER SETUP by RAF-LEGIZ"
+        echo "========================================"
+        echo ""
+        echo "1) SSH Настройка"
+        echo "0) Выход"
+        echo ""
+
+        read -p "Выберите действие: " ACTION
+
+        case $ACTION in
+
+            1)
+                ssh_menu
+                ;;
+
+            0)
+                exit 0
+                ;;
+
+            *)
+                echo "Неверный выбор"
+                sleep 2
+                ;;
+
+        esac
+
+    done
+}
+
+main_menu
