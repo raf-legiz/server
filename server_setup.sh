@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
 #
-# ssh_menu.sh — меню настройки подключения по SSH
+# server_setup.sh — меню для первоначальной настройки сервера
 #
-#   1) Шаг 1. Как выпустить ключи на ПК (инструкция)
-#   2) Шаг 2. Добавить публичный ключ на сервер
-#   3) Шаг 3. Собрать блок для файла config и настроить порт
-#   4) Шаг 4. Закрыть старый порт (после проверки входа)
-#   5) Показать текущее состояние SSH
+#   1) Сменить пароль root
+#   2) Создать пользователя с правами sudo
+#   3) Настройка SSH
+#        Шаг 1. Как выпустить ключи на своём ПК (инструкция)
+#        Шаг 2. Добавить публичный ключ на сервер
+#        Шаг 3. Собрать блок для файла config (на ПК) и настроить порт
+#        Шаг 4. Закрыть старый порт 22 (после проверки входа)
+#        Статус. Показать текущее состояние SSH
 #   0) Выход
 #
-# Запуск: sudo bash ssh_menu.sh
+# Запуск: sudo bash server_setup.sh
 
 set -u
 
@@ -30,7 +33,9 @@ header() { echo; echo "${CYAN}=== $* ===${NC}"; }
 SSHD_CONFIG="/etc/ssh/sshd_config"
 SSHD_BIN="$(command -v sshd 2>/dev/null || echo /usr/sbin/sshd)"
 SSHD_LAST_BACKUP=""
-SSH_USER=""
+LAST_CREATED_USER=""   # последний созданный в этой сессии пользователь
+SSH_USER=""            # пользователь, для которого настраиваем SSH
+PASSWORD=""
 REPLY_VALUE=""
 SSH_SOCKET_DROPIN="/etc/systemd/system/ssh.socket.d/server_setup.conf"
 
@@ -91,6 +96,37 @@ install_package() {
     fi
 }
 
+# Определяем группу с правами sudo: Debian/Ubuntu -> sudo, RHEL-семейство -> wheel
+detect_sudo_group() {
+    if   getent group sudo  >/dev/null 2>&1; then echo "sudo"
+    elif getent group wheel >/dev/null 2>&1; then echo "wheel"
+    else echo ""
+    fi
+}
+
+# Запрос пароля с подтверждением -> PASSWORD
+ask_password() {
+    local p1 p2
+    while true; do
+        read -r -s -p "Введите пароль: " p1; echo
+        if [[ -z "$p1" ]]; then
+            error "Пароль не может быть пустым."
+            continue
+        fi
+        if [[ ${#p1} -lt 8 ]]; then
+            warn "Пароль короче 8 символов — лучше использовать более длинный."
+            ask_yes_no "Всё равно использовать?" n || continue
+        fi
+        read -r -s -p "Повторите пароль: " p2; echo
+        if [[ "$p1" != "$p2" ]]; then
+            error "Пароли не совпадают, попробуйте ещё раз."
+            continue
+        fi
+        PASSWORD="$p1"
+        return 0
+    done
+}
+
 is_ipv4() { [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; }
 
 # Внешний IPv4 сервера (запасной вариант — адрес основного интерфейса)
@@ -116,7 +152,7 @@ list_login_users() {
 
 # Выбор пользователя для SSH -> SSH_USER
 ask_ssh_user() {
-    local def="${SSH_USER:-${SUDO_USER:-root}}"
+    local def="${SSH_USER:-${LAST_CREATED_USER:-${SUDO_USER:-root}}}"
     echo "Доступные пользователи: $(list_login_users | tr '\n' ' ')"
     while true; do
         ask_default "Для какого пользователя настраиваем подключение?" "$def"
@@ -351,7 +387,76 @@ ssh_enable_port() {
 }
 
 # =====================================================================
-#                  ШАГИ SSH-МЕНЮ
+#                 1. СМЕНА ПАРОЛЯ ROOT
+# =====================================================================
+
+change_root_password() {
+    header "Смена пароля пользователя root"
+    ask_password
+    if echo "root:${PASSWORD}" | chpasswd; then
+        info "Пароль root успешно изменён."
+    else
+        error "Не удалось изменить пароль root."
+    fi
+    PASSWORD=""
+}
+
+# =====================================================================
+#                 2. СОЗДАНИЕ ПОЛЬЗОВАТЕЛЯ С SUDO
+# =====================================================================
+
+create_sudo_user() {
+    header "Создание пользователя с правами sudo"
+
+    local sudo_group
+    sudo_group=$(detect_sudo_group)
+    if [[ -z "$sudo_group" ]]; then
+        error "Не найдена группа sudo/wheel. Установите sudo: apt install sudo  или  dnf install sudo"
+        return 1
+    fi
+
+    local username
+    while true; do
+        read -r -p "Имя нового пользователя: " username
+        if [[ -z "$username" ]]; then
+            error "Имя не может быть пустым."
+        elif ! [[ "$username" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
+            error "Недопустимое имя. Используйте строчные латинские буквы, цифры, '_' и '-' (начинать с буквы или '_')."
+        else
+            break
+        fi
+    done
+
+    if id "$username" >/dev/null 2>&1; then
+        warn "Пользователь '$username' уже существует."
+        if ask_yes_no "Добавить его в группу $sudo_group?" n; then
+            if usermod -aG "$sudo_group" "$username"; then
+                info "Пользователь '$username' добавлен в группу $sudo_group."
+                LAST_CREATED_USER="$username"
+            else
+                error "Не удалось добавить в группу."
+            fi
+        fi
+        return 0
+    fi
+
+    ask_password
+
+    if useradd -m -s /bin/bash "$username"; then
+        echo "${username}:${PASSWORD}" | chpasswd
+        usermod -aG "$sudo_group" "$username"
+        LAST_CREATED_USER="$username"
+        info "Пользователь '$username' создан и добавлен в группу $sudo_group."
+        echo "    Проверка: su - $username  →  sudo whoami  (должно вывести root)"
+        echo "    Дальше можно настроить вход по SSH-ключу: пункт меню «Настройка SSH»."
+    else
+        error "Не удалось создать пользователя '$username'."
+    fi
+    PASSWORD=""
+}
+
+# =====================================================================
+#                 3. НАСТРОЙКА SSH
 # =====================================================================
 
 # ---------- Шаг 1: инструкция для ПК ----------
@@ -694,14 +799,18 @@ ssh_step_close_old_port() {
     fi
 }
 
-# ---------- Шаг 5: статус ----------
+# ---------- Статус SSH ----------
 ssh_status() {
     header "Текущее состояние SSH"
 
     local svc active="не удалось определить"
     for svc in ssh sshd; do
         if systemctl cat "${svc}.service" >/dev/null 2>&1; then
-            if systemctl is-active "$svc" >/dev/null 2>&1; then active="${GREEN}активна${NC} ($svc)"; else active="${RED}не активна${NC} ($svc)"; fi
+            if systemctl is-active "$svc" >/dev/null 2>&1; then
+                active="${GREEN}активна${NC} ($svc)"
+            else
+                active="${RED}не активна${NC} ($svc)"
+            fi
             break
         fi
     done
@@ -749,16 +858,13 @@ ssh_status() {
     fi
 }
 
-# =====================================================================
-#                         МЕНЮ SSH
-# =====================================================================
-
+# ---------- Меню SSH ----------
 show_ssh_menu() {
     local ports
     ports=$(current_ssh_ports 2>/dev/null || echo "?")
     echo
     echo "${CYAN}==============================${NC}"
-    echo "${CYAN}   Подключение по SSH${NC}"
+    echo "${CYAN}   Настройка SSH${NC}"
     echo "${CYAN}==============================${NC}"
     echo "  Текущие порты SSH: ${YELLOW}${ports}${NC}"
     echo "${CYAN}------------------------------${NC}"
@@ -767,7 +873,7 @@ show_ssh_menu() {
     echo "  3) Шаг 3. Собрать блок для файла config и настроить порт"
     echo "  4) Шаг 4. Закрыть старый порт 22 (после проверки входа)"
     echo "  5) Показать текущее состояние SSH"
-    echo "  0) Выход"
+    echo "  0) Назад"
     echo "${CYAN}------------------------------${NC}"
 }
 
@@ -788,14 +894,42 @@ ssh_menu() {
     done
 }
 
+# =====================================================================
+#                         ГЛАВНОЕ МЕНЮ
+# =====================================================================
+
+show_menu() {
+    echo
+    echo "${CYAN}==============================${NC}"
+    echo "${CYAN}   Настройка сервера${NC}"
+    echo "${CYAN}==============================${NC}"
+    echo "  1) Сменить пароль root"
+    echo "  2) Создать пользователя с правами sudo"
+    echo "  3) Настройка SSH"
+    echo "  0) Выход"
+    echo "${CYAN}------------------------------${NC}"
+}
+
 main() {
     if [[ $EUID -ne 0 ]]; then
         error "Скрипт нужно запускать от root (или через sudo)."
         exit 1
     fi
-    ssh_menu
+    local choice
+    while true; do
+        show_menu
+        read -r -p "Выберите пункт: " choice
+        case "$choice" in
+            1) change_root_password ;;
+            2) create_sudo_user ;;
+            3) ssh_menu ;;
+            0) echo "Выход."; exit 0 ;;
+            *) error "Неверный выбор, введите 0, 1, 2 или 3." ;;
+        esac
+    done
 }
 
+# Запускаем меню только при прямом запуске (чтобы файл можно было подключать для тестов)
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     main "$@"
 fi
